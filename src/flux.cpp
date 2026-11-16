@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -81,6 +82,26 @@ static_assert(sizeof(LogItem) == 288, "LogItem ABI must remain 288 bytes");
 namespace {
 using flux::detail::LogItem;
 using flux::detail::SymbolTable;
+
+std::chrono::system_clock::time_point time_point_from_ns(std::uint64_t ns)
+{
+    const auto duration = std::chrono::duration_cast<std::chrono::system_clock::duration>(
+        std::chrono::nanoseconds(ns));
+    return std::chrono::system_clock::time_point(duration);
+}
+
+std::uint32_t current_thread_id() noexcept
+{
+#if defined(__linux__)
+    return static_cast<std::uint32_t>(::gettid());
+#else
+    // macOS and other POSIX targets do not expose Linux's gettid(). A stable
+    // process-local hash is sufficient for log correlation and avoids a
+    // platform-specific syscall on the producer hot path.
+    return static_cast<std::uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
+}
+
 [[maybe_unused]] std::string basename(std::string_view s)
 {
     auto p = s.find_last_of("/\\");
@@ -284,7 +305,7 @@ class PatternFormatter final : public flux::Formatter {
                     case Kind::Timestamp:
                         if (timestamp.empty()) {
                             std::ostringstream ts;
-                            auto tp = std::chrono::system_clock::time_point(std::chrono::nanoseconds(i.ns));
+                            auto tp = time_point_from_ns(i.ns);
                             auto t = std::chrono::system_clock::to_time_t(tp);
                             std::tm tm{};
                             localtime_r(&t, &tm);
@@ -333,7 +354,7 @@ class FastDefaultFormatter final : public flux::Formatter {
     }
     static void append_timestamp(std::string& out, std::uint64_t ns)
     {
-        const auto tp = std::chrono::system_clock::time_point(std::chrono::nanoseconds(ns));
+        const auto tp = time_point_from_ns(ns);
         const auto seconds = std::chrono::system_clock::to_time_t(tp);
         std::tm tm{};
         localtime_r(&seconds, &tm);
@@ -588,7 +609,7 @@ void emit(Logger& logger, Level lvl, std::source_location loc, std::string msg) 
         i.level = lvl;
         i.ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
                    .count();
-        thread_local std::uint32_t cached_tid = static_cast<std::uint32_t>(::gettid());
+        thread_local std::uint32_t cached_tid = current_thread_id();
         i.tid = cached_tid;
         i.name_id = logger.name_id_;
         thread_local const char* cached_file = nullptr;

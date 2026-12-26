@@ -66,28 +66,7 @@ class mpmc_bounded_queue {
         return true;
     }
 
-    bool try_pop(T& value) noexcept
-    {
-        if (!buffer_) return false;
-        cell* c;
-        std::size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
-        for (;;) {
-            c = &buffer_[pos & mask_];
-            const auto seq = c->sequence.load(std::memory_order_acquire);
-            // sequence==pos+1 表示消费者可以取走已发布的数据。
-            const auto dif = static_cast<std::intptr_t>(seq) - static_cast<std::intptr_t>(pos + 1);
-            if (dif == 0) {
-                if (dequeue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) break;
-            } else if (dif < 0) {
-                return false;
-            } else {
-                pos = dequeue_pos_.load(std::memory_order_relaxed);
-            }
-        }
-        value = std::move(c->data);
-        c->sequence.store(pos + mask_ + 1, std::memory_order_release);
-        return true;
-    }
+    bool try_pop(T& value) noexcept { return try_pop_impl<std::memory_order_acquire>(value); }
 
     std::size_t size() const noexcept
     {
@@ -108,8 +87,7 @@ class mpmc_bounded_queue {
             return try_pop(value);
         }
         sleeping_.store(true, std::memory_order_seq_cst);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (try_pop(value)) {
+        if (try_pop_impl<std::memory_order_seq_cst>(value)) {
             sleeping_.store(false, std::memory_order_relaxed);
             return true;
         }
@@ -130,6 +108,29 @@ class mpmc_bounded_queue {
     }
 
  private:
+    template <std::memory_order SeqLoadOrder>
+    bool try_pop_impl(T& value) noexcept
+    {
+        if (!buffer_) return false;
+        cell* c;
+        std::size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
+        for (;;) {
+            c = &buffer_[pos & mask_];
+            const auto seq = c->sequence.load(SeqLoadOrder);
+            // sequence==pos+1 表示消费者可以取走已发布的数据。
+            const auto dif = static_cast<std::intptr_t>(seq) - static_cast<std::intptr_t>(pos + 1);
+            if (dif == 0) {
+                if (dequeue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) break;
+            } else if (dif < 0) {
+                return false;
+            } else {
+                pos = dequeue_pos_.load(std::memory_order_relaxed);
+            }
+        }
+        value = std::move(c->data);
+        c->sequence.store(pos + mask_ + 1, std::memory_order_release);
+        return true;
+    }
     struct cell {
         std::atomic<std::size_t> sequence{0};
         T data{};

@@ -42,21 +42,37 @@ class FileSink final : public flux::Sink {
     bool write(std::span<const std::string_view> ls) noexcept override
     {
         try {
+            if (fd_ < 0) {
+                fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+                if (fd_ < 0) return false;
+                struct stat st {};
+                written_ = (::fstat(fd_, &st) == 0) ? static_cast<std::size_t>(st.st_size) : 0;
+            }
             std::size_t n = 0;
             for (auto s : ls)
                 n += s.size();
-            if (rot_ && rot_->max_size && written_ + buf_.size() + n > rot_->max_size) {
-                flush();
+            if (rot_ && rot_->max_size && (written_ + buf_.size() > 0) && (written_ + buf_.size() + n > rot_->max_size)) {
+                if (!flush()) return false;
+                if (fsync_policy() == flux::FsyncPolicy::OnRotation) {
+                    (void)::fsync(fd_);
+                }
                 ::close(fd_);
                 fd_ = -1;
-                for (unsigned i = rot_->keep; i > 0; --i) {
-                    auto a = path_ + "." + std::to_string(i), b = path_ + "." + std::to_string(i + 1);
-                    if (i == rot_->keep)
-                        std::filesystem::remove(a);
-                    else if (std::filesystem::exists(a))
-                        std::filesystem::rename(a, b);
+                std::error_code ec;
+                if (rot_->keep == 0) {
+                    std::filesystem::remove(path_, ec);
+                } else {
+                    for (unsigned i = rot_->keep; i > 0; --i) {
+                        auto a = path_ + "." + std::to_string(i);
+                        if (i == rot_->keep) {
+                            std::filesystem::remove(a, ec);
+                        } else if (std::filesystem::exists(a, ec)) {
+                            auto b = path_ + "." + std::to_string(i + 1);
+                            std::filesystem::rename(a, b, ec);
+                        }
+                    }
+                    if (std::filesystem::exists(path_, ec)) std::filesystem::rename(path_, path_ + ".1", ec);
                 }
-                if (std::filesystem::exists(path_)) std::filesystem::rename(path_, path_ + ".1");
                 fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
                 if (fd_ < 0) return false;
                 written_ = 0;
@@ -73,18 +89,24 @@ class FileSink final : public flux::Sink {
     bool flush() noexcept override
     {
         try {
+            if (fd_ < 0) return false;
             std::size_t offset = 0;
             while (offset < buf_.size()) {
                 const auto n = ::write(fd_, buf_.data() + offset, buf_.size() - offset);
                 if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) return false;
+                if (n <= 0) {
+                    if (offset > 0) {
+                        buf_.erase(0, offset);
+                        written_ += offset;
+                    }
+                    return false;
+                }
                 offset += static_cast<std::size_t>(n);
             }
-            written_ += buf_.size();
-            if (fsync_ == flux::FsyncPolicy::Always && ::fsync(fd_) != 0) return false;
-            bool ok = true;
+            written_ += offset;
             buf_.clear();
-            return ok;
+            if (fsync_policy() == flux::FsyncPolicy::Always && ::fsync(fd_) != 0) return false;
+            return true;
         } catch (...) {
             return false;
         }

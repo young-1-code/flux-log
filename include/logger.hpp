@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <format>
 #include <source_location>
@@ -30,9 +31,14 @@ struct BoundedCharIter {
 class Logger {
  public:
     // 热路径只做等级判断；默认阈值为 Info。
-    bool should_log(Level l) const noexcept { return static_cast<unsigned>(l) >= static_cast<unsigned>(level_); }
-    void set_level(Level l) noexcept { level_ = l; }
-    void set_overflow(OverflowPolicy p) noexcept { policy_ = p; }
+    bool should_log(Level l) const noexcept
+    {
+        return static_cast<unsigned>(l) >= static_cast<unsigned>(level_.load(std::memory_order_relaxed));
+    }
+    void set_level(Level l) noexcept { level_.store(l, std::memory_order_relaxed); }
+    Level level() const noexcept { return level_.load(std::memory_order_relaxed); }
+    void set_overflow(OverflowPolicy p) noexcept { policy_.store(p, std::memory_order_relaxed); }
+    OverflowPolicy overflow() const noexcept { return policy_.load(std::memory_order_relaxed); }
     // 参数在生产线程展开，常规消息（<=256B）直接在栈上格式化，零堆分配。
     template <class... A>
     void log(Level l, std::source_location loc, std::format_string<A...> fmt, A&&... a) noexcept
@@ -62,8 +68,8 @@ class Logger {
     friend void shutdown(std::chrono::milliseconds);
     std::string name_;
     std::uint16_t name_id_{0};
-    Level level_{Level::Info};
-    OverflowPolicy policy_{OverflowPolicy::DropNewest};
+    std::atomic<Level> level_{Level::Info};
+    std::atomic<OverflowPolicy> policy_{OverflowPolicy::DropNewest};
     friend void detail::emit(Logger&, Level, std::source_location, std::string_view, bool) noexcept;
 };
 }  // namespace flux

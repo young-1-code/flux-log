@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <functional>
@@ -16,15 +17,15 @@ class Sink {
     virtual bool write(std::span<const std::string_view>) noexcept = 0;
     virtual bool flush() noexcept = 0;
     // fsync 策略属于 sink，而 flush_interval 属于全局后端。
-    virtual void set_fsync(FsyncPolicy p) noexcept { fsync_ = p; }
-    FsyncPolicy fsync_policy() const noexcept { return fsync_; }
-    void set_level(Level l) noexcept { level_ = l; }
-    Level level() const noexcept { return level_; }
+    virtual void set_fsync(FsyncPolicy p) noexcept { fsync_.store(p, std::memory_order_relaxed); }
+    FsyncPolicy fsync_policy() const noexcept { return fsync_.load(std::memory_order_relaxed); }
+    void set_level(Level l) noexcept { level_.store(l, std::memory_order_relaxed); }
+    Level level() const noexcept { return level_.load(std::memory_order_relaxed); }
     virtual std::string name() const { return {}; }
 
  protected:
-    FsyncPolicy fsync_{FsyncPolicy::OnRotation};
-    Level level_{Level::Trace};
+    std::atomic<FsyncPolicy> fsync_{FsyncPolicy::OnRotation};
+    std::atomic<Level> level_{Level::Trace};
 };
 std::shared_ptr<Sink> make_file_sink(std::string path, std::optional<Rotate> rotate = std::nullopt,
                                      std::size_t buffer_size = 1 << 20);

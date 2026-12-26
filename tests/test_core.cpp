@@ -231,17 +231,23 @@ void test_messages_and_pattern()
         lg.set_level(flux::Level::Info);
         lg.set_overflow(flux::OverflowPolicy::Block);
         const auto before = flux::stats();
-        FLUX_INFO(lg, "sink-filtered");
+        FLUX_INFO(lg, "sink-filtered-1");
         FLUX_WARN(lg, "kept={}", 7);
+        FLUX_WARN(lg, "kept={}", 8);
+        FLUX_INFO(lg, "sink-filtered-2");
+        FLUX_ERROR(lg, "kept={}", 9);
         flux::shutdown(std::chrono::seconds(5));
 
         const auto after = flux::stats();
-        FLUX_CHECK(after.sink_filtered - before.sink_filtered == 1);
-        FLUX_CHECK(after.persisted.at(p2.string()) == 1);
+        FLUX_CHECK(after.sink_filtered - before.sink_filtered == 2);
+        FLUX_CHECK(after.persisted.at(p2.string()) == 3);
         const auto lines = read_lines(p2);
-        FLUX_CHECK(lines.size() == 1);
+        FLUX_CHECK(lines.size() == 3);
         FLUX_CHECK(lines[0].find("|warn|pat|test_core.cpp:") != std::string::npos);
         FLUX_CHECK(lines[0].ends_with("|kept=7"));
+        FLUX_CHECK(lines[1].ends_with("|kept=8"));
+        FLUX_CHECK(lines[2].find("|error|pat|test_core.cpp:") != std::string::npos);
+        FLUX_CHECK(lines[2].ends_with("|kept=9"));
     }
 
     std::filesystem::remove_all(dir);

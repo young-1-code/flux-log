@@ -174,6 +174,54 @@ void test_daily_rollover_cleanup_and_paths()
 
     std::filesystem::remove_all(dir);
 }
+
+void test_file_sink_writev_and_iov_chunking()
+{
+    const auto dir = make_temp_dir("writev");
+    const auto path = (dir / "iov.log").string();
+
+    // Small buffer threshold (64B) forces writev_all on buffered + incoming spans.
+    auto sink = flux::make_file_sink(path, std::nullopt, 64);
+    std::string expected;
+
+    // 1. Partial buffer (<64B) followed by incoming spans crossing threshold (buf + ls -> writev).
+    std::string head(30, 'H');
+    head.push_back('\n');
+    std::array<std::string_view, 1> first{head};
+    FLUX_CHECK(sink->write(first));
+    expected += head;
+
+    std::string part1(25, 'X');
+    part1.push_back('\n');
+    std::string part2(25, 'Y');
+    part2.push_back('\n');
+    std::array<std::string_view, 3> second{part1, std::string_view{}, part2};
+    FLUX_CHECK(sink->write(second));
+    expected += part1;
+    expected += part2;
+    // writev already flushed directly to fd without calling sink->flush().
+    FLUX_CHECK(read_all(path) == expected);
+
+    // 2. >64 spans in one write() exercises kMaxIov chunking with pre-buffered data.
+    std::string pre = "prefix\n";
+    std::array<std::string_view, 1> pre_batch{pre};
+    FLUX_CHECK(sink->write(pre_batch));
+    expected += pre;
+
+    std::vector<std::string> storage;
+    std::vector<std::string_view> many;
+    storage.reserve(150);
+    many.reserve(150);
+    for (int i = 0; i < 150; ++i) {
+        storage.push_back("line-" + std::to_string(i) + "\n");
+        many.emplace_back(storage.back());
+        expected += storage.back();
+    }
+    FLUX_CHECK(sink->write(many));
+    FLUX_CHECK(read_all(path) == expected);
+
+    std::filesystem::remove_all(dir);
+}
 }  // namespace
 
 int main()
@@ -181,6 +229,7 @@ int main()
     test_rotating_keep_and_exact_boundary();
     test_rotating_keep_zero();
     test_daily_rollover_cleanup_and_paths();
+    test_file_sink_writev_and_iov_chunking();
     std::cout << "test_sinks PASSED\n";
     return 0;
 }

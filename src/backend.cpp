@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -17,10 +18,11 @@ void backend_loop()
     auto& s = state();
     constexpr std::size_t batch_capacity = 256;
     std::vector<LogItem> batch;
-    std::vector<std::string> lines;
+    std::string batch_buf;
+    std::array<std::size_t, batch_capacity + 1> offsets{};
     std::vector<std::string_view> views;
     batch.reserve(batch_capacity);
-    lines.resize(batch_capacity);
+    batch_buf.reserve(batch_capacity * 128);
     views.reserve(batch_capacity);
 
     auto flush_all_sinks = [&]() {
@@ -119,33 +121,54 @@ void backend_loop()
             batch.push_back(std::move(item));
         }
 
+        batch_buf.clear();
+        offsets[0] = 0;
         bool batch_has_error = false;
         for (std::size_t i = 0; i < batch.size(); ++i) {
-            // 保留 string 的内部容量，只清除上一批的内容。
-            lines[i].clear();
-            s.fmt->format(batch[i], lines[i]);
+            s.fmt->format(batch[i], batch_buf);
+            offsets[i + 1] = batch_buf.size();
             if (batch[i].level >= flux::Level::Error) batch_has_error = true;
         }
 
         for (std::size_t si = 0; si < s.sinks.size(); ++si) {
             auto& k = s.sinks[si];
             views.clear();
+            std::size_t accepted_count = 0;
             std::size_t filtered = 0;
             const auto sink_level = static_cast<unsigned>(k->level());
-            for (std::size_t i = 0; i < batch.size(); ++i) {
-                if (static_cast<unsigned>(batch[i].level) < sink_level) {
-                    ++filtered;
-                } else {
-                    views.emplace_back(lines[i]);
+            if (sink_level == 0) [[likely]] {
+                accepted_count = batch.size();
+                if (!batch_buf.empty()) views.emplace_back(batch_buf);
+            } else {
+                std::size_t run_start = 0;
+                bool in_run = false;
+                for (std::size_t i = 0; i < batch.size(); ++i) {
+                    if (static_cast<unsigned>(batch[i].level) < sink_level) {
+                        ++filtered;
+                        if (in_run) {
+                            if (offsets[i] > run_start)
+                                views.emplace_back(batch_buf.data() + run_start, offsets[i] - run_start);
+                            in_run = false;
+                        }
+                    } else {
+                        ++accepted_count;
+                        if (!in_run) {
+                            run_start = offsets[i];
+                            in_run = true;
+                        }
+                    }
+                }
+                if (in_run && offsets[batch.size()] > run_start) {
+                    views.emplace_back(batch_buf.data() + run_start, offsets[batch.size()] - run_start);
                 }
             }
             if (filtered > 0) s.at.sink_filtered.fetch_add(filtered, std::memory_order_relaxed);
-            if (views.empty()) continue;
+            if (accepted_count == 0) continue;
             if (k->write(views)) {
-                s.persisted[si].fetch_add(views.size(), std::memory_order_relaxed);
+                s.persisted[si].fetch_add(accepted_count, std::memory_order_relaxed);
                 has_unflushed = true;
             } else {
-                s.at.sink_failed.fetch_add(views.size(), std::memory_order_relaxed);
+                s.at.sink_failed.fetch_add(accepted_count, std::memory_order_relaxed);
             }
         }
 

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -164,7 +165,10 @@ class FastDefaultFormatter final : public flux::Formatter {
     void format(const LogItem& item, std::string& out) noexcept override
     {
         try {
-            out.reserve(out.size() + 64 + item.text_len);
+            const std::size_t needed = out.size() + 64 + item.text_len;
+            if (needed > out.capacity()) [[unlikely]] {
+                out.reserve(std::max(needed, out.capacity() * 2));
+            }
             ts_cache_.append(out, item.ns);
             out.append(" [");
             out.append(flux::level_str(item.level));

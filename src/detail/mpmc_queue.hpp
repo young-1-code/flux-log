@@ -32,7 +32,12 @@ class mpmc_bounded_queue {
         buffer_ = std::move(next);
         mask_ = n - 1;
         capacity_ = n;
-        notify();
+        {
+            std::lock_guard lock(wait_mutex_);
+            sleeping_.store(false, std::memory_order_relaxed);
+            woken_ = false;
+        }
+        wait_cv_.notify_one();
     }
 
     bool try_push(T&& value) noexcept
@@ -54,8 +59,10 @@ class mpmc_bounded_queue {
             }
         }
         c->data = std::move(value);
-        c->sequence.store(pos + 1, std::memory_order_release);
-        notify();
+        c->sequence.store(pos + 1, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst)) [[unlikely]] {
+            notify();
+        }
         return true;
     }
 
@@ -94,19 +101,32 @@ class mpmc_bounded_queue {
     bool wait_pop(T& value, std::chrono::milliseconds timeout)
     {
         if (try_pop(value)) return true;
-        sleeping_.store(true, std::memory_order_release);
+        std::unique_lock lock(wait_mutex_);
+        if (woken_) {
+            woken_ = false;
+            lock.unlock();
+            return try_pop(value);
+        }
+        sleeping_.store(true, std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         if (try_pop(value)) {
-            sleeping_.store(false, std::memory_order_release);
+            sleeping_.store(false, std::memory_order_relaxed);
             return true;
         }
-        std::unique_lock lock(wait_mutex_);
-        wait_cv_.wait_for(lock, timeout, [&] { return size() != 0; });
-        sleeping_.store(false, std::memory_order_release);
+        wait_cv_.wait_for(lock, timeout, [&] { return woken_ || size() != 0; });
+        woken_ = false;
+        sleeping_.store(false, std::memory_order_relaxed);
+        lock.unlock();
         return try_pop(value);
     }
     void notify() noexcept
     {
-        if (sleeping_.exchange(false, std::memory_order_acq_rel)) wait_cv_.notify_one();
+        {
+            std::lock_guard lock(wait_mutex_);
+            sleeping_.store(false, std::memory_order_relaxed);
+            woken_ = true;
+        }
+        wait_cv_.notify_one();
     }
 
  private:
@@ -119,8 +139,9 @@ class mpmc_bounded_queue {
     std::size_t capacity_{0};
     alignas(64) std::atomic<std::size_t> enqueue_pos_{0};
     alignas(64) std::atomic<std::size_t> dequeue_pos_{0};
-    std::atomic_bool sleeping_{false};
-    mutable std::mutex wait_mutex_;
+    alignas(64) std::atomic_bool sleeping_{false};
+    alignas(64) mutable std::mutex wait_mutex_;
+    bool woken_{false};
     std::condition_variable wait_cv_;
 };
 }  // namespace flux::detail

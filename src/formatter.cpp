@@ -1,10 +1,9 @@
 #include <charconv>
-#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
-#include <iomanip>
 #include <memory>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,12 +18,55 @@ namespace {
 using flux::detail::LogItem;
 using flux::detail::SymbolTable;
 
-std::chrono::system_clock::time_point time_point_from_ns(std::uint64_t ns)
+void append_uint(std::string& out, std::uint64_t value)
 {
-    const auto duration = std::chrono::duration_cast<std::chrono::system_clock::duration>(
-        std::chrono::nanoseconds(ns));
-    return std::chrono::system_clock::time_point(duration);
+    char buffer[32];
+    auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    if (error == std::errc{}) out.append(buffer, end);
 }
+
+// 缓存整秒前缀 "YYYY-MM-DD HH:MM:SS"，同一秒内避免重复调用 localtime_r 与 strftime。
+class TimestampCache {
+    std::time_t last_sec_{-1};
+    char sec_buf_[32]{};
+    std::size_t sec_len_{0};
+
+ public:
+    void append(std::string& out, std::uint64_t ns)
+    {
+        const auto sec = static_cast<std::time_t>(ns / 1000000000ULL);
+        if (sec != last_sec_) [[unlikely]] {
+            std::tm tm{};
+            localtime_r(&sec, &tm);
+            sec_len_ = std::strftime(sec_buf_, sizeof(sec_buf_), "%Y-%m-%d %H:%M:%S", &tm);
+            last_sec_ = sec;
+        }
+        const auto micros = static_cast<std::uint32_t>((ns / 1000ULL) % 1000000ULL);
+        char suffix[7];
+        suffix[0] = '.';
+        std::uint32_t v = micros;
+        suffix[6] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+        suffix[5] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+        suffix[4] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+        suffix[3] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+        suffix[2] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+        suffix[1] = static_cast<char>('0' + (v % 10));
+        if (sec_len_ == 19) [[likely]] {
+            char buf[26];
+            std::memcpy(buf, sec_buf_, 19);
+            std::memcpy(buf + 19, suffix, 7);
+            out.append(buf, sizeof(buf));
+        } else {
+            out.append(sec_buf_, sec_len_);
+            out.append(suffix, sizeof(suffix));
+        }
+    }
+};
 
 // PatternFormatter 把生产时间戳和符号表字段渲染成最终文本行。
 class PatternFormatter final : public flux::Formatter {
@@ -36,6 +78,7 @@ class PatternFormatter final : public flux::Formatter {
     std::vector<Token> tokens_;
     SymbolTable* names_;
     SymbolTable* files_;
+    TimestampCache ts_cache_;
 
  public:
     PatternFormatter(std::string p, SymbolTable* names, SymbolTable* files) : names_(names), files_(files)
@@ -75,48 +118,35 @@ class PatternFormatter final : public flux::Formatter {
     void format(const LogItem& i, std::string& o) noexcept override
     {
         try {
-            std::string timestamp;
             for (const auto& token : tokens_) {
                 switch (token.kind) {
                     case Kind::Literal:
-                        o += token.literal;
+                        o.append(token.literal);
                         break;
                     case Kind::Timestamp:
-                        if (timestamp.empty()) {
-                            std::ostringstream ts;
-                            auto tp = time_point_from_ns(i.ns);
-                            auto t = std::chrono::system_clock::to_time_t(tp);
-                            std::tm tm{};
-                            localtime_r(&t, &tm);
-                            const auto micros =
-                                std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()) % 1000000;
-                            ts << std::put_time(&tm, "%Y-%m-%d %H:%M:%S") << '.' << std::setfill('0') << std::setw(6)
-                               << micros.count();
-                            timestamp = ts.str();
-                        }
-                        o += timestamp;
+                        ts_cache_.append(o, i.ns);
                         break;
                     case Kind::Level:
-                        o += flux::level_str(i.level);
+                        o.append(flux::level_str(i.level));
                         break;
                     case Kind::Tid:
-                        o += std::to_string(i.tid);
+                        append_uint(o, i.tid);
                         break;
                     case Kind::Name:
-                        if (names_) o += names_->resolve(i.name_id);
+                        if (names_) o.append(names_->resolve(i.name_id));
                         break;
                     case Kind::File:
-                        if (files_) o += files_->resolve(i.file_id);
+                        if (files_) o.append(files_->resolve(i.file_id));
                         break;
                     case Kind::Line:
-                        o += std::to_string(i.line);
+                        append_uint(o, i.line);
                         break;
                     case Kind::Message:
-                        o += i.view();
+                        o.append(i.view());
                         break;
                 }
             }
-            o += '\n';
+            o.push_back('\n');
         } catch (...) {
         }
     }
@@ -126,33 +156,7 @@ class PatternFormatter final : public flux::Formatter {
 class FastDefaultFormatter final : public flux::Formatter {
     SymbolTable* names_;
     SymbolTable* files_;
-
-    static void append_uint(std::string& out, std::uint64_t value)
-    {
-        char buffer[32];
-        auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
-        if (error == std::errc{}) out.append(buffer, end);
-    }
-
-    static void append_timestamp(std::string& out, std::uint64_t ns)
-    {
-        const auto tp = time_point_from_ns(ns);
-        const auto seconds = std::chrono::system_clock::to_time_t(tp);
-        std::tm tm{};
-        localtime_r(&seconds, &tm);
-        char date[32];
-        const auto length = std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &tm);
-        out.append(date, length);
-        out.push_back('.');
-        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()) % 1000000;
-        char digits[16];
-        auto [end, error] = std::to_chars(digits, digits + sizeof(digits), micros.count());
-        if (error == std::errc{}) {
-            const auto count = static_cast<std::size_t>(end - digits);
-            out.append(6 - count, '0');
-            out.append(digits, end);
-        }
-    }
+    TimestampCache ts_cache_;
 
  public:
     FastDefaultFormatter(SymbolTable* names, SymbolTable* files) : names_(names), files_(files) {}
@@ -161,7 +165,7 @@ class FastDefaultFormatter final : public flux::Formatter {
     {
         try {
             out.reserve(out.size() + 64 + item.text_len);
-            append_timestamp(out, item.ns);
+            ts_cache_.append(out, item.ns);
             out.append(" [");
             out.append(flux::level_str(item.level));
             out.append("][");
@@ -172,7 +176,7 @@ class FastDefaultFormatter final : public flux::Formatter {
             out.append(files_->resolve(item.file_id));
             out.push_back(':');
             append_uint(out, item.line);
-            out.append("]");
+            out.push_back(']');
             out.append(item.view());
             out.push_back('\n');
         } catch (...) {

@@ -44,20 +44,23 @@ void backend_loop()
         for (std::size_t si = 0; si < s.sinks.size(); ++si) {
             auto& k = s.sinks[si];
             views.clear();
+            std::size_t filtered = 0;
+            const auto sink_level = static_cast<unsigned>(k->level());
             for (std::size_t i = 0; i < batch.size(); ++i) {
-                if (static_cast<unsigned>(batch[i].level) < static_cast<unsigned>(k->level())) {
-                    s.at.sink_filtered++;
+                if (static_cast<unsigned>(batch[i].level) < sink_level) {
+                    ++filtered;
                 } else {
                     views.emplace_back(lines[i]);
                 }
             }
+            if (filtered > 0) s.at.sink_filtered.fetch_add(filtered, std::memory_order_relaxed);
             if (views.empty()) continue;
             if (k->write(views)) {
                 s.persisted[si].fetch_add(views.size(), std::memory_order_relaxed);
             } else {
                 s.at.sink_failed.fetch_add(views.size(), std::memory_order_relaxed);
             }
-            if (flush_needed && k->flush()) s.at.flushes++;
+            if (flush_needed && k->flush()) s.at.flushes.fetch_add(1, std::memory_order_relaxed);
         }
     }
     // 退出时最后一次 flush，正常批次只在周期或 error/panic 时 flush。

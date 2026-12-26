@@ -1,6 +1,6 @@
 #include <chrono>
 #include <filesystem>
-#include <flux/log.hpp>
+#include <log.hpp>
 #include <iostream>
 
 int main(int argc, char** argv)

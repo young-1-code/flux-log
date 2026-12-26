@@ -1,5 +1,5 @@
 #include <chrono>
-#include <flux/logger.hpp>
+#include <logger.hpp>
 #include <iostream>
 
 int main(int argc, char** argv)

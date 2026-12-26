@@ -1,0 +1,101 @@
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <source_location>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include "detail/state.hpp"
+#include "logger.hpp"
+
+namespace {
+std::uint32_t current_thread_id() noexcept
+{
+#if defined(__linux__)
+    return static_cast<std::uint32_t>(::gettid());
+#else
+    // macOS and other POSIX targets do not expose Linux's gettid(). A stable
+    // process-local hash is sufficient for log correlation and avoids a
+    // platform-specific syscall on the producer hot path.
+    return static_cast<std::uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
+}
+
+std::string_view file_basename(std::string_view s) noexcept
+{
+    auto p = s.find_last_of("/\\");
+    return s.substr(p == std::string_view::npos ? 0 : p + 1);
+}
+}  // namespace
+
+namespace flux::detail {
+void record_format_failed() noexcept
+{
+    auto& s = state();
+    s.at.format_failed++;
+}
+
+void emit(Logger& logger, Level lvl, std::source_location loc, std::string msg) noexcept
+{
+    try {
+        auto& s = state();
+        if (msg.size() > 65535) {
+            s.at.oversize_truncated++;
+            msg.resize(65535);
+        }
+        LogItem i;
+        i.level = lvl;
+        i.ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
+                   .count();
+        thread_local std::uint32_t cached_tid = current_thread_id();
+        i.tid = cached_tid;
+        i.name_id = logger.name_id_;
+        thread_local const char* cached_file = nullptr;
+        thread_local std::uint16_t cached_file_id = 0;
+        if (loc.file_name() != cached_file) {
+            cached_file = loc.file_name();
+            cached_file_id = s.files.intern(file_basename(loc.file_name()));
+        }
+        i.file_id = cached_file_id;
+        i.line = loc.line();
+        i.text_len = static_cast<std::uint16_t>(msg.size());
+        if (msg.size() <= 256)
+            std::memcpy(i.text, msg.data(), msg.size());
+        else {
+            i.spill = std::make_unique<char[]>(msg.size());
+            std::memcpy(i.spill.get(), msg.data(), msg.size());
+        }
+        for (;;) {
+            if (!s.running.load(std::memory_order_acquire)) {
+                if (s.stopping.load(std::memory_order_acquire))
+                    s.at.post_shutdown++;
+                else
+                    s.at.pre_init++;
+                std::fwrite(msg.data(), 1, msg.size(), stderr);
+                std::fputc('\n', stderr);
+                return;
+            }
+            if (s.q.try_push(std::move(i))) {
+                s.at.accepted++;
+                return;
+            }
+            if (logger.policy_ == OverflowPolicy::DropNewest) {
+                s.at.queue_dropped++;
+                return;
+            }
+            std::this_thread::yield();
+        }
+    } catch (...) {
+        auto& s = state();
+        s.at.format_failed++;
+    }
+}
+}  // namespace flux::detail
